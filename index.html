@@ -97,7 +97,8 @@
   td.booked.mine { background: #dbeafe; }
   .b-title { font-weight: 600; word-break: break-word; }
   .b-user { font-size: 0.82rem; color: #4b5563; margin: 2px 0 4px; }
-  .note { margin-top: 12px; font-size: 0.82rem; color: #6b7280; }
+  .note { margin-top: 12px; min-height: 1.2em; font-size: 0.85rem; color: #6b7280; }
+  button:disabled { opacity: 0.6; cursor: wait; }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 10px; font-size: 0.85rem; }
   .legend span::before {
     content: ""; display: inline-block; width: 12px; height: 12px;
@@ -156,7 +157,7 @@
         <tbody id="tableBody"></tbody>
       </table>
     </div>
-    <p class="note">เวอร์ชันสาธิต: ข้อมูลเก็บในเบราว์เซอร์นี้เท่านั้น ไม่แชร์ข้ามเครื่อง</p>
+    <p class="note" id="status"></p>
   </main>
 </section>
 
@@ -172,21 +173,44 @@
   ];
   var HOURS = [8, 9, 10, 11, 12, 13, 14, 15, 16]; // 9 ช่อง 08:00–17:00
 
-  // ---------- localStorage ----------
-  function load(key, fallback) {
-    try {
-      var v = localStorage.getItem(key);
-      return v === null ? fallback : JSON.parse(v);
-    } catch (e) {
-      return fallback;
-    }
+  // ---------- session (เก็บแค่ token ในเบราว์เซอร์ ข้อมูลจริงอยู่ในฐานข้อมูล) ----------
+  function getToken() { return localStorage.getItem("token"); }
+  function getCurrentUser() { return localStorage.getItem("currentUser"); }
+  function setSession(token, username) {
+    localStorage.setItem("token", token);
+    localStorage.setItem("currentUser", username);
   }
-  function save(key, value) {
-    localStorage.setItem(key, JSON.stringify(value));
+  function clearSession() {
+    localStorage.removeItem("token");
+    localStorage.removeItem("currentUser");
   }
-  function getUsers() { return load("users", []); }
-  function getBookings() { return load("bookings", []); }
-  function getCurrentUser() { return load("currentUser", null); }
+
+  // ---------- API ----------
+  function api(method, path, body) {
+    var headers = { "Content-Type": "application/json" };
+    var token = getToken();
+    if (token) headers.Authorization = "Bearer " + token;
+    return fetch(path, {
+      method: method,
+      headers: headers,
+      body: body ? JSON.stringify(body) : undefined
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (res.status === 401 && path.indexOf("/api/bookings") === 0) {
+          clearSession();
+          showView();
+        }
+        if (!res.ok) {
+          var err = new Error(data.error || "เกิดข้อผิดพลาด (" + res.status + ")");
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      });
+    }, function () {
+      throw new Error("เชื่อมต่อเซิร์ฟเวอร์ไม่ได้");
+    });
+  }
 
   // ---------- helpers ----------
   function $(id) { return document.getElementById(id); }
@@ -196,10 +220,6 @@
     return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
   }
   function hourLabel(h) { return pad(h) + ":00–" + pad(h + 1) + ":00"; }
-  function newId() {
-    return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-  }
-  // ช่องนี้เลยเวลาแล้วหรือยัง (เริ่มช่องแล้วถือว่าย้อนหลัง)
   function isPast(dateStr, hour) {
     var p = dateStr.split("-");
     var start = new Date(+p[0], +p[1] - 1, +p[2], hour, 0, 0);
@@ -211,16 +231,21 @@
     if (text !== undefined) e.textContent = text;
     return e;
   }
+  function setBusy(on) {
+    Array.prototype.forEach.call(document.querySelectorAll("#loginForm button"), function (b) {
+      b.disabled = on;
+    });
+  }
 
   // ---------- views ----------
   function showView() {
     var user = getCurrentUser();
-    if (user) {
+    if (user && getToken()) {
       $("loginView").classList.add("hidden");
       $("bookingView").classList.remove("hidden");
       $("currentUserName").textContent = user;
       if (!$("datePicker").value) $("datePicker").value = todayStr();
-      renderTable();
+      loadBookings();
     } else {
       $("bookingView").classList.add("hidden");
       $("loginView").classList.remove("hidden");
@@ -235,60 +260,71 @@
 
   // ---------- auth ----------
   function readCreds() {
-    return {
-      username: $("username").value.trim(),
-      password: $("password").value
-    };
+    return { username: $("username").value.trim(), password: $("password").value };
   }
 
   function login(e) {
     e.preventDefault();
     var c = readCreds();
-    if (!c.username || !c.password) {
-      setMsg("กรุณากรอกชื่อผู้ใช้และรหัสผ่าน", "error");
-      return;
-    }
-    var found = getUsers().some(function (u) {
-      return u.username === c.username && u.password === c.password;
-    });
-    if (!found) {
-      setMsg("ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง", "error");
-      return;
-    }
-    save("currentUser", c.username);
-    $("loginForm").reset();
-    setMsg("");
-    showView();
+    if (!c.username || !c.password) return setMsg("กรุณากรอกชื่อผู้ใช้และรหัสผ่าน", "error");
+    setBusy(true);
+    setMsg("กำลังเข้าสู่ระบบ...");
+    api("POST", "/api/auth", { action: "login", username: c.username, password: c.password })
+      .then(function (data) {
+        setSession(data.token, data.username);
+        $("loginForm").reset();
+        setMsg("");
+        $("datePicker").value = todayStr();
+        showView();
+      })
+      .catch(function (err) { setMsg(err.message, "error"); })
+      .then(function () { setBusy(false); });
   }
 
   function register() {
     var c = readCreds();
-    if (!c.username || !c.password) {
-      setMsg("กรุณากรอกชื่อผู้ใช้และรหัสผ่าน", "error");
-      return;
-    }
-    var users = getUsers();
-    if (users.some(function (u) { return u.username === c.username; })) {
-      setMsg("ชื่อผู้ใช้นี้ถูกใช้แล้ว", "error");
-      return;
-    }
-    users.push({ username: c.username, password: c.password });
-    save("users", users);
-    $("password").value = "";
-    setMsg("สมัครสมาชิกสำเร็จ กรุณาเข้าสู่ระบบ", "ok");
+    if (!c.username || !c.password) return setMsg("กรุณากรอกชื่อผู้ใช้และรหัสผ่าน", "error");
+    setBusy(true);
+    setMsg("กำลังสมัครสมาชิก...");
+    api("POST", "/api/auth", { action: "register", username: c.username, password: c.password })
+      .then(function () {
+        $("password").value = "";
+        setMsg("สมัครสมาชิกสำเร็จ กรุณาเข้าสู่ระบบ", "ok");
+      })
+      .catch(function (err) { setMsg(err.message, "error"); })
+      .then(function () { setBusy(false); });
   }
 
   function logout() {
-    localStorage.removeItem("currentUser");
+    api("POST", "/api/auth", { action: "logout" }).catch(function () {});
+    clearSession();
     $("loginForm").reset();
     setMsg("");
     showView();
   }
 
   // ---------- booking ----------
+  var currentBookings = [];
+  var loadSeq = 0;
+
+  function loadBookings() {
+    var date = $("datePicker").value || todayStr();
+    var seq = ++loadSeq;
+    $("status").textContent = "กำลังโหลด...";
+    return api("GET", "/api/bookings?date=" + encodeURIComponent(date))
+      .then(function (data) {
+        if (seq !== loadSeq) return;
+        currentBookings = data.bookings || [];
+        $("status").textContent = "";
+        renderTable();
+      })
+      .catch(function (err) {
+        if (seq !== loadSeq) return;
+        $("status").textContent = err.message;
+      });
+  }
+
   function book(roomId, date, hour) {
-    var user = getCurrentUser();
-    if (!user) return showView();
     if (isPast(date, hour)) {
       alert("ไม่สามารถจองย้อนหลังได้");
       return renderTable();
@@ -296,47 +332,18 @@
     var title = prompt("หัวข้อการประชุม");
     if (title === null) return;
     title = title.trim();
-    if (!title) {
-      alert("กรุณากรอกหัวข้อการประชุม");
-      return;
-    }
-    // อ่านข้อมูลล่าสุดอีกครั้ง กันจองซ้ำ (เช่น เปิดหลายแท็บ)
-    var bookings = getBookings();
-    var taken = bookings.some(function (b) {
-      return b.roomId === roomId && b.date === date && b.hour === hour;
-    });
-    if (taken) {
-      alert("ช่องนี้ถูกจองแล้ว");
-      return renderTable();
-    }
-    if (isPast(date, hour)) {
-      alert("ไม่สามารถจองย้อนหลังได้");
-      return renderTable();
-    }
-    bookings.push({
-      id: newId(),
-      roomId: roomId,
-      date: date,
-      hour: hour,
-      title: title,
-      username: user
-    });
-    save("bookings", bookings);
-    renderTable();
+    if (!title) return alert("กรุณากรอกหัวข้อการประชุม");
+    api("POST", "/api/bookings", { roomId: roomId, date: date, hour: hour, title: title })
+      .catch(function (err) { if (err.status !== 401) alert(err.message); })
+      .then(loadBookings);
   }
 
-  function cancel(id) {
-    var user = getCurrentUser();
-    var bookings = getBookings();
-    var b = bookings.find(function (x) { return x.id === id; });
-    if (!b) return renderTable();
-    if (b.username !== user) {
-      alert("ยกเลิกได้เฉพาะการจองของตัวเอง");
-      return;
-    }
+  function cancel(b) {
+    if (b.username !== getCurrentUser()) return alert("ยกเลิกได้เฉพาะการจองของตัวเอง");
     if (!confirm("ยืนยันการยกเลิกการจอง \"" + b.title + "\" ?")) return;
-    save("bookings", getBookings().filter(function (x) { return x.id !== id; }));
-    renderTable();
+    api("DELETE", "/api/bookings?id=" + encodeURIComponent(b.id))
+      .catch(function (err) { if (err.status !== 401) alert(err.message); })
+      .then(loadBookings);
   }
 
   // ---------- render ----------
@@ -350,7 +357,6 @@
   function renderTable() {
     var user = getCurrentUser();
     var date = $("datePicker").value || todayStr();
-    var bookings = getBookings().filter(function (b) { return b.date === date; });
     var body = $("tableBody");
     body.innerHTML = "";
 
@@ -359,14 +365,16 @@
       tr.appendChild(el("th", "", hourLabel(h)));
       ROOMS.forEach(function (r) {
         var td = document.createElement("td");
-        var b = bookings.find(function (x) { return x.roomId === r.id && x.hour === h; });
+        var b = currentBookings.find(function (x) {
+          return x.roomId === r.id && x.hour === h && x.date === date;
+        });
         if (b) {
           td.className = "booked" + (b.username === user ? " mine" : "");
           td.appendChild(el("div", "b-title", b.title));
           td.appendChild(el("div", "b-user", "โดย " + b.username));
           if (b.username === user) {
             var btn = el("button", "btn-danger", "ยกเลิก");
-            btn.addEventListener("click", function () { cancel(b.id); });
+            btn.addEventListener("click", function () { cancel(b); });
             td.appendChild(btn);
           }
         } else if (isPast(date, h)) {
@@ -388,9 +396,11 @@
   $("loginForm").addEventListener("submit", login);
   $("registerBtn").addEventListener("click", register);
   $("logoutBtn").addEventListener("click", logout);
-  $("datePicker").addEventListener("change", renderTable);
-  // ข้อมูลเปลี่ยนจากแท็บอื่น
-  window.addEventListener("storage", showView);
+  $("datePicker").addEventListener("change", function () {
+    currentBookings = [];
+    renderTable();
+    loadBookings();
+  });
 
   renderHead();
   $("datePicker").value = todayStr();
